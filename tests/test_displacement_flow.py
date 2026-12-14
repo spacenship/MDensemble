@@ -576,17 +576,28 @@ def test_physics_sees_a_real_structure_not_an_interpolant():
 # --- config guards -----------------------------------------------------------
 
 
-def test_displacement_rejects_endpoint_rollout():
+def test_displacement_rejects_the_differentiable_endpoint_loss():
+    """Only the *loss* rollout is incompatible, and the two must not be merged.
+
+    ``_differentiable_rollout`` calls ``model(x, tau, ...)`` and steps x in
+    coordinate space, never building a flow state, so it would call the model
+    with the input it was sized for missing. The validation rollout goes
+    through ``model.sample``, which dispatches to ``integrate_displacement_ode``
+    and draws its own eps -- it is what supplies ``endpoint_moved`` /
+    ``endpoint_spread``, the only in-training amplitude signal, so rejecting it
+    would leave the displacement path steered on ``velocity_cosine`` alone.
+    That metric ranks arms in the opposite order to every distributional one
+    (README section 19), which is exactly the failure this split prevents.
+    """
     config = Config()
     config.flow.path_type = "displacement"
     config.loss.endpoint_enabled = True
-    with pytest.raises(ValueError, match="endpoint rollout"):
+    with pytest.raises(ValueError, match="differentiable endpoint loss"):
         validate_config(config)
 
     config.loss.endpoint_enabled = False
     config.train.val_endpoint_enabled = True
-    with pytest.raises(ValueError, match="endpoint rollout"):
-        validate_config(config)
+    validate_config(config)
 
 
 def test_mismatched_flow_state_is_rejected():
@@ -617,3 +628,132 @@ def test_mismatched_flow_state_is_rejected():
             inputs["residue_types"], inputs["temperature"], inputs["physical_delta_t"],
             inputs["residue_mask"], flow_state=torch.randn(batch, length, 3, generator=generator),
         )
+
+
+# --- the scale-free flow-state edge feature ----------------------------------
+
+
+def _edge_setup(generator: torch.Generator, batch: int = 2, length: int = 12):
+    from protein_flow.geometry.graph import build_geometric_graph
+
+    x0 = _tie_free_coords(batch, length, generator)
+    mask = torch.ones(batch, length, dtype=torch.bool)
+    graph = build_geometric_graph(x0, mask, k=5)
+    return graph, batch * length
+
+
+def _build_small_model_scale_free() -> tuple[DualGraphFlowModel, Config]:
+    """The same weights as :func:`_build_small_model`, reading the rescaled
+    feature -- so a difference in output is the feature, not the init."""
+    model, config = _build_small_model()
+    config.flow.scale_free_state_edge = True
+    torch.manual_seed(SEED)
+    return DualGraphFlowModel(config).eval(), config
+
+
+def test_scale_free_state_edge_is_invariant_to_the_state_amplitude():
+    """The whole point of the flag: scaling every s_i by the same factor must
+    leave the third scalar alone.
+
+    Smoothing shrinks the state differences without changing their directions,
+    which is what collapses the raw feature (6.00 -> 1.43 measured) and starves
+    a third of the flow-state signal. The ratio depends only on the angle, so
+    it survives.
+    """
+    from protein_flow.models.geometric_encoder import flow_state_edge_features
+
+    generator = torch.Generator().manual_seed(SEED)
+    graph, num_nodes = _edge_setup(generator)
+    state = torch.randn(num_nodes, 3, generator=generator)
+    args = (graph.edge_index, graph.relative_vectors, graph.distances)
+
+    reference = flow_state_edge_features(state, *args, scale_free=True)
+    for factor in (0.1, 10.0):
+        scaled = flow_state_edge_features(factor * state, *args, scale_free=True)
+        torch.testing.assert_close(scaled[:, 2], reference[:, 2], atol=ATOL, rtol=RTOL)
+
+    # The raw form is the thing being fixed: it scales with the amplitude.
+    raw = flow_state_edge_features(state, *args)
+    raw_scaled = flow_state_edge_features(0.1 * state, *args)
+    torch.testing.assert_close(raw_scaled[:, 2], 0.1 * raw[:, 2], atol=ATOL, rtol=RTOL)
+
+
+def test_scale_free_state_edge_is_bounded_and_not_constant():
+    """Bounded in [0, 1] by the triangle inequality, and still carrying signal.
+
+    A feature that is constant would be as useless as one that vanishes, which
+    is the failure this flag exists to avoid -- so the spread is asserted too.
+    """
+    from protein_flow.models.geometric_encoder import flow_state_edge_features
+
+    generator = torch.Generator().manual_seed(SEED)
+    graph, num_nodes = _edge_setup(generator)
+    state = torch.randn(num_nodes, 3, generator=generator)
+
+    feats = flow_state_edge_features(
+        state, graph.edge_index, graph.relative_vectors, graph.distances, scale_free=True
+    )
+    assert float(feats[:, 2].min()) >= 0.0
+    assert float(feats[:, 2].max()) <= 1.0 + ATOL
+    assert float(feats[:, 2].std()) > 0.05
+
+
+def test_scale_free_state_edge_keeps_the_model_equivariant():
+    """The rescaling divides by two norms, so it stays rotation-invariant and
+    the SE(3) guarantee that the raw feature carries must survive it."""
+    generator = torch.Generator().manual_seed(SEED)
+    model, config = _build_small_model_scale_free()
+    batch, length = 3, 14
+
+    x0 = _tie_free_coords(batch, length, generator)
+    flow_state = torch.randn(batch, length, 3, generator=generator)
+    tau = torch.rand(batch, generator=generator)
+    inputs = _model_inputs(batch, length, config, generator)
+    rotation = _random_rotation(generator)
+
+    with torch.no_grad():
+        v = model(x0, tau, inputs["sequence_embedding"], inputs["residue_types"],
+                  inputs["temperature"], inputs["physical_delta_t"], inputs["residue_mask"],
+                  flow_state=flow_state)
+        v_rotated = model(x0 @ rotation, tau, inputs["sequence_embedding"], inputs["residue_types"],
+                          inputs["temperature"], inputs["physical_delta_t"], inputs["residue_mask"],
+                          flow_state=flow_state @ rotation)
+
+    torch.testing.assert_close(v_rotated, v @ rotation, atol=ATOL, rtol=RTOL)
+
+
+def test_scale_free_state_edge_changes_the_velocity():
+    """The flag must actually reach the network -- both ends of it.
+
+    Encoder and decoder each build the edge scalars separately, so a plumbing
+    miss in either one would leave half the model on the old feature and the
+    flag would look like it worked.
+    """
+    generator = torch.Generator().manual_seed(SEED)
+    baseline, config = _build_small_model()
+    scale_free, _ = _build_small_model_scale_free()
+    assert baseline.geometric_encoder.scale_free_state_edge is False
+    assert scale_free.geometric_encoder.scale_free_state_edge is True
+    assert scale_free.decoder.scale_free_state_edge is True
+
+    batch, length = 3, 14
+    x0 = _tie_free_coords(batch, length, generator)
+    flow_state = torch.randn(batch, length, 3, generator=generator)
+    tau = torch.rand(batch, generator=generator)
+    inputs = _model_inputs(batch, length, config, generator)
+
+    args = (x0, tau, inputs["sequence_embedding"], inputs["residue_types"],
+            inputs["temperature"], inputs["physical_delta_t"], inputs["residue_mask"])
+    with torch.no_grad():
+        v_baseline = baseline(*args, flow_state=flow_state)
+        v_scale_free = scale_free(*args, flow_state=flow_state)
+
+    assert not torch.allclose(v_baseline, v_scale_free, atol=1e-3)
+
+
+def test_scale_free_state_edge_requires_the_displacement_path():
+    config = Config()
+    config.flow.path_type = "linear"
+    config.flow.scale_free_state_edge = True
+    with pytest.raises(ValueError, match="scale_free_state_edge"):
+        validate_config(config)

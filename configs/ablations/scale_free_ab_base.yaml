@@ -1,0 +1,69 @@
+# Shared base for the scale-free / smoothing A/B (README section 19, item 2).
+#
+# The question: does making the third flow-state edge scalar scale-free
+# (||s_j - s_i|| / (||s_i|| + ||s_j||)) make correlated base noise viable?
+# Smoothing was measured and rejected once already -- 8 rounds trained worse on
+# every distributional metric *and* on physics -- and the leading explanation
+# was that it collapses exactly the feature that measures what smoothing
+# removes, starving a third of the flow-state signal.
+#
+# What the diagnostic says about that explanation, re-measured here
+# (scripts/diagnostics/flow_state_features.py, 8 rounds vs white noise):
+#
+#            mean            std
+#   raw      6.00 -> 1.43    2.60 -> 1.12   (-57% spread)
+#   ratio    0.71 -> 0.22    0.21 -> 0.19   (-9%  spread)
+#
+# So the README's phrasing ("the ratio would hold up") is right about the
+# feature's *discriminating power* and wrong about its mean -- the mean falls
+# nearly as fast as the raw form's. The spread is what a downstream MLP can
+# use, and that is what survives. Stated in advance so it can be falsified:
+# if starvation was the real cause, arm D beats arm B by a wide margin; if
+# smoothing is simply the wrong prior for this model, D lands near B and the
+# feature change is a null result.
+#
+# One caveat the previous analysis did not record: the rescaled feature's
+# absolute spread (~0.20) is about 13x smaller than the two sibling scalars
+# (~2.64), which share an MLP input with it. A slow start on arms C/D that
+# catches up is that scale mismatch, not the hypothesis failing.
+#
+# Built on the norigid run, which is the current best setup -- this stacks on
+# top of remove_rigid_motion rather than re-testing without it.
+#
+# Schedule: 1,500 steps on chunk 0, matching the protocol of the original
+# smoothing head-to-head so the two are comparable.
+
+base_config: ../mdcath_backbone_rotate_displacement_norigid.yaml
+
+data:
+  rotation:
+    # All four arms train on chunk 0 and stop inside it. Prefetching would
+    # have each arm pull chunk 1 in the background for a chunk it never
+    # reaches; keeping the chunk means the arms (and any rerun) share one
+    # download instead of re-fetching 30 GB each.
+    prefetch_chunks: 0
+    delete_after_use: false
+
+train:
+  # 6,280 = passes_per_chunk (40) x batches_per_pass (157), i.e. exactly the
+  # budget the loop gives chunk 0 before rotating to chunk 1. Not a
+  # statistically motivated number -- it is the longest extension that costs
+  # no new download (chunk 1 is another 138 GB) and keeps the training data
+  # fixed for the whole comparison, so the arms are never compared across a
+  # change of data.
+  #
+  # The first pass of this A/B ran to 1,500 and could not separate "smoothing
+  # needs longer" from "smoothing is worse": at that length the distributional
+  # metrics are dominated by how far each arm has moved from its own
+  # initialisation (moved starts at 1.212 and every arm was still on the way
+  # down). What is *not* confounded is velocity_cosine, and there the
+  # white-noise/smoothing gap widened over the three validations available
+  # (0.147 -> 0.157 -> 0.166) while the smoothing arm improved more slowly
+  # (+0.029 against +0.048). 4.2x the steps and ~16 validations is what turns
+  # that three-point extrapolation into a trend that can be read.
+  max_steps: 6280
+  log_every: 50
+  # velocity_ratio / velocity_cosine here are the collapse detectors and the
+  # metric this extension is being run to resolve; the final call still comes
+  # from evaluate_ensemble.py.
+  val_every: 375

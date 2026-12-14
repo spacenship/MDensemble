@@ -36,17 +36,25 @@ mask, x0 = batch["atom_mask"], batch["source_coords"]
 graph = build_geometric_graph(x0, mask, k=config.model.graph.knn_k)
 n = x0.shape[0] * x0.shape[1]
 
-print(f"{'rounds':>8}{'s_i.u_ij':>12}{'s_j.u_ij':>12}{'||s_j-s_i||':>14}{'||s_i||':>10}")
-print("-" * 56)
+print(f"{'rounds':>8}{'s_i.u_ij':>12}{'s_j.u_ij':>12}{'||s_j-s_i||':>14}{'raw std':>10}"
+      f"{'scale-free':>12}{'sf std':>10}{'||s_i||':>10}")
+print("-" * 88)
 for rounds in (0, 2, 4, 8, 12):
     eps = sample_zero_com_noise(
         x0.shape, mask, config.flow.noise_scale, device, x0.dtype,
         torch.Generator().manual_seed(0), coords=x0, smoothing_rounds=rounds,
         knn_k=config.model.graph.knn_k,
     )
-    feats = flow_state_edge_features(
-        eps.reshape(n, 3), graph.edge_index, graph.relative_vectors, graph.distances
-    )
+    state = eps.reshape(n, 3)
+    args = (state, graph.edge_index, graph.relative_vectors, graph.distances)
+    feats = flow_state_edge_features(*args)
+    scale_free = flow_state_edge_features(*args, scale_free=True)
     print(f"{rounds:>8}{feats[:, 0].std():>12.4f}{feats[:, 1].std():>12.4f}"
-          f"{feats[:, 2].mean():>14.4f}{eps.reshape(n,3).norm(dim=-1).mean():>10.4f}")
+          f"{feats[:, 2].mean():>14.4f}{feats[:, 2].std():>10.4f}"
+          f"{scale_free[:, 2].mean():>12.4f}{scale_free[:, 2].std():>10.4f}"
+          f"{state.norm(dim=-1).mean():>10.4f}")
 print("\nA collapsing third column means the feature stops carrying information.")
+print("The scale-free column is ||s_j - s_i|| / (||s_i|| + ||s_j||), which is what")
+print("flow.scale_free_state_edge switches on: it should hold up where the raw")
+print("column collapses, and keep a non-trivial spread (sf std) while doing so --")
+print("a constant column would be just as starved as a vanishing one.")

@@ -48,7 +48,7 @@ data:
 
   source: mdcath
   # Where the rotation stages shards. This is {rotation.local_dir}/data.
-  mdcath_dir: /home/mipstu/wjYang/MolecularDynamics/mdCATH_rotating/data
+  mdcath_dir: /data1/miplab/wjyang/mdCATH_rotating/data
   mdcath_frame_gap: 5
   mdcath_sampling_max_frame_gap: 5
   mdcath_ps_per_frame: null
@@ -66,7 +66,7 @@ data:
     enabled: true
     repo_id: compsciencelab/mdCATH
     manifest_path: configs/manifests/mdcath_all.json
-    local_dir: /home/mipstu/wjYang/MolecularDynamics/mdCATH_rotating
+    local_dir: /data1/miplab/wjyang/mdCATH_rotating
     # 200 domains ~= 134 GB per chunk (measured mean shard 670 MB), so the
     # resident set is val (~17 GB) + current + prefetched ~= 285 GB. The
     # byte ceiling matters because shard sizes vary 3.7x: a count-only split

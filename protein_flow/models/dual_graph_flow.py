@@ -104,6 +104,7 @@ class DualGraphFlowModel(nn.Module):
             use_chirality_features=model_cfg.geometric_encoder.use_chirality_features,
             gradient_checkpointing=model_cfg.geometric_encoder.gradient_checkpointing,
             use_flow_state=self.uses_flow_state,
+            scale_free_state_edge=config.flow.scale_free_state_edge,
         )
 
         self.fusion = GatedFusion(
@@ -126,6 +127,7 @@ class DualGraphFlowModel(nn.Module):
             rbf_max_dist=graph_cfg.rbf_max_dist,
             remove_com_velocity=model_cfg.decoder.remove_com_velocity,
             use_flow_state=self.uses_flow_state,
+            scale_free_state_edge=config.flow.scale_free_state_edge,
             remove_rigid_motion=config.flow.remove_rigid_motion,
         )
 

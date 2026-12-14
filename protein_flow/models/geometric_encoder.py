@@ -59,6 +59,7 @@ def flow_state_edge_features(
     relative_vectors: Tensor,
     distances: Tensor,
     eps: float = 1e-8,
+    scale_free: bool = False,
 ) -> Tensor:
     """Rotation-invariant projections of the flow state onto each edge: [E, 3].
 
@@ -73,16 +74,20 @@ def flow_state_edge_features(
       s_j . u_ij   -- how much the neighbour's displacement points at j
       ||s_j - s_i|| -- how differently the two ends are being displaced
 
-    Caution when combining with ``flow.noise_smoothing_rounds``: the third
-    scalar measures exactly what smoothing removes, so it shrinks as the base
-    noise is made collective. Measured on real batches, its mean falls
+    ``scale_free`` divides the third scalar by ``||s_i|| + ||s_j||``, which is
+    what makes it usable together with ``flow.noise_smoothing_rounds``. The raw
+    form measures exactly what smoothing removes, so it shrinks as the base
+    noise is made collective: measured on real batches its mean falls
     6.00 (white) -> 2.65 (4 rounds) -> 1.43 (8 rounds) while the first two are
     unchanged at ~2.64. That starves a third of the flow-state signal, and is
     the leading explanation for the correlated-noise arm learning the field
-    worse (velocity cosine 0.457 versus 0.695 for white noise) despite
-    scoring better on the physics terms. A scale-free form such as
-    ``||s_j - s_i|| / (||s_i|| + ||s_j||)`` would decouple the two; it has not
-    been tried.
+    worse (velocity cosine 0.457 versus 0.695 for white noise) despite scoring
+    better on the physics terms. The ratio is a function of the angle between
+    the two vectors alone -- for ``||s_i|| == ||s_j||`` it is exactly
+    ``sin(theta/2)`` -- so shrinking both magnitudes together leaves it fixed,
+    and it stays bounded in [0, 1]. The magnitude it drops is not lost: it
+    reaches the network through the first two scalars and the encoder's
+    per-node magnitude embedding. See scripts/diagnostics/flow_state_features.py.
 
     Note ``src`` is the neighbour j and ``dst`` the centre i (see
     :class:`~protein_flow.geometry.graph.GeometricGraph`).
@@ -91,11 +96,17 @@ def flow_state_edge_features(
     unit_vectors = relative_vectors / (distances.unsqueeze(-1) + eps)
     state_center = flow_state_flat[dst]
     state_neighbor = flow_state_flat[src]
+    difference = (state_neighbor - state_center).norm(dim=-1)
+    if scale_free:
+        # eps guards the padding edges, where both states are exactly zero.
+        difference = difference / (
+            state_center.norm(dim=-1) + state_neighbor.norm(dim=-1) + eps
+        )
     return torch.stack(
         [
             (state_center * unit_vectors).sum(dim=-1),
             (state_neighbor * unit_vectors).sum(dim=-1),
-            (state_neighbor - state_center).norm(dim=-1),
+            difference,
         ],
         dim=-1,
     )
@@ -108,6 +119,7 @@ def build_edge_scalar_features(
     rbf_max_dist: float,
     flow_state_flat: Optional[Tensor] = None,
     eps: float = 1e-8,
+    scale_free_state_edge: bool = False,
 ) -> Tensor:
     rbf = rbf_encode(graph.distances, num_rbf, rbf_min_dist, rbf_max_dist)
     features = [
@@ -120,7 +132,8 @@ def build_edge_scalar_features(
     if flow_state_flat is not None:
         features.append(
             flow_state_edge_features(
-                flow_state_flat, graph.edge_index, graph.relative_vectors, graph.distances, eps
+                flow_state_flat, graph.edge_index, graph.relative_vectors, graph.distances, eps,
+                scale_free=scale_free_state_edge,
             )
         )
     return torch.cat(features, dim=-1)
@@ -210,12 +223,14 @@ class GeometricEncoder(nn.Module):
         use_chirality_features: bool = True,
         gradient_checkpointing: bool = False,
         use_flow_state: bool = False,
+        scale_free_state_edge: bool = False,
         eps: float = 1e-8,
     ):
         super().__init__()
         self.use_chirality_features = use_chirality_features
         self.gradient_checkpointing = gradient_checkpointing
         self.use_flow_state = use_flow_state
+        self.scale_free_state_edge = scale_free_state_edge
         self.knn_k = knn_k
         self.use_radius_cutoff = use_radius_cutoff
         self.radius_cutoff = radius_cutoff
@@ -319,7 +334,8 @@ class GeometricEncoder(nn.Module):
         relative_vectors = graph.relative_vectors
         distances = graph.distances
         edge_scalars = build_edge_scalar_features(
-            graph, self.num_rbf, self.rbf_min_dist, self.rbf_max_dist, flow_state_flat, self.eps
+            graph, self.num_rbf, self.rbf_min_dist, self.rbf_max_dist, flow_state_flat, self.eps,
+            scale_free_state_edge=self.scale_free_state_edge,
         )
 
         checkpointing = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
@@ -355,7 +371,8 @@ class GeometricEncoder(nn.Module):
                     # so the flow-state projections onto them have to be redone.
                     refreshed.append(
                         flow_state_edge_features(
-                            flow_state_flat, graph.edge_index, relative_vectors, distances, self.eps
+                            flow_state_flat, graph.edge_index, relative_vectors, distances, self.eps,
+                            scale_free=self.scale_free_state_edge,
                         )
                     )
                 edge_scalars = torch.cat(refreshed, dim=-1)

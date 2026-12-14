@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from protein_flow.data.shard_manifest import ShardEntry, ShardManifest
+from protein_flow.log_setup import quiet_third_party_logging
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +488,10 @@ def _main(payload_path: str) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s | %(levelname)s | [downloader] %(message)s"
     )
+    # This process is where the HTTP chatter comes from: one INFO record per
+    # request, 200 shards per chunk, all of it interleaved with the trainer's
+    # own lines in the shared log.
+    quiet_third_party_logging()
     payload = json.loads(Path(payload_path).read_text())
     entries = [ShardEntry(**entry) for entry in payload["entries"]]
     # world_size=1: the parent already narrowed this to one rank's slice.

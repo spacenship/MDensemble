@@ -1,0 +1,13 @@
+# Arm C -- the feature change alone, with white noise. Isolates the cost of
+# rescaling a feature that was not starved in the first place: with 0 rounds
+# the raw form is healthy (std 2.60), so C is expected to land at or slightly
+# below A. If C beats A the rescaling helps for a reason unrelated to
+# smoothing, which would be worth knowing on its own.
+base_config: scale_free_ab_base.yaml
+
+flow:
+  scale_free_state_edge: true
+  noise_smoothing_rounds: 0
+
+train:
+  ckpt_dir: checkpoints_ab_scale_free/c_sf0

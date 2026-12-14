@@ -552,6 +552,12 @@ def evaluate_detailed(
     endpoint_temperature_source: Dict[float, float] = defaultdict(float)
     endpoint_temperature_generated: Dict[float, float] = defaultdict(float)
     endpoint_temperature_counts: Dict[float, int] = defaultdict(int)
+    # Amplitude accumulators, kept as energies (squared RMS) because the RMS of
+    # a pooled set is the root of the pooled mean square, not the mean of the
+    # roots. See the same convention in scripts/diagnostics/path_amplitude.py.
+    endpoint_moved_energy = 0.0
+    endpoint_spread_energy = 0.0
+    endpoint_delta_energy = 0.0
     endpoint_batch_count = 0
     endpoint_batch_indices: set[int] = set()
     max_batches = config.train.val_max_batches
@@ -634,15 +640,54 @@ def evaluate_detailed(
             kabsch_result = masked_kabsch_align(
                 batch["source_coords"], batch["target_coords"], particle_mask
             )
-            generated, _ = model.sample(
-                batch["source_coords"], batch["sequence_embedding"], batch["residue_types"],
-                batch["residue_mask"], batch["temperature"], batch["physical_delta_t"],
-                num_steps=config.train.val_endpoint_num_steps,
-                solver=config.train.val_endpoint_solver,
-                return_trajectory=False,
-                **atom_inputs,
-            )
+            def draw():
+                sample, _ = model.sample(
+                    batch["source_coords"], batch["sequence_embedding"], batch["residue_types"],
+                    batch["residue_mask"], batch["temperature"], batch["physical_delta_t"],
+                    num_steps=config.train.val_endpoint_num_steps,
+                    solver=config.train.val_endpoint_solver,
+                    return_trajectory=False,
+                    **atom_inputs,
+                )
+                return sample
+
+            generated = draw()
             mask = particle_mask.to(generated.dtype)
+
+            # Amplitude, measured the way evaluate_ensemble.py measures it, so a
+            # run can be stopped on it rather than on velocity_cosine -- which
+            # ranks arms in the *opposite* order to every distributional metric
+            # (README section 19). A second draw is what makes `spread` (the
+            # thermal fluctuation, the largest remaining deficit) observable at
+            # all; one draw can only ever report the mean field. The rollout is
+            # already budgeted by val_endpoint_max_batches, so this doubles a
+            # cost that is capped rather than one that scales with the run.
+            second = draw()
+
+            def amplitude_energy(field: Tensor) -> float:
+                return float(
+                    (field.pow(2).sum(-1) * mask).sum() / mask.sum().clamp(min=1.0)
+                )
+
+            # Kabsch-align each draw onto the source before measuring: delta is
+            # defined by aligning x1 onto x0 and so carries zero rigid-body
+            # content by construction, so anything alignment removes here is
+            # amplitude spent on a mode the target cannot contain.
+            source_coords = batch["source_coords"]
+            aligned_first = masked_kabsch_align(
+                source_coords, generated, particle_mask
+            ).aligned_target
+            aligned_second = masked_kabsch_align(
+                source_coords, second, particle_mask
+            ).aligned_target
+            endpoint_moved_energy += 0.5 * (
+                amplitude_energy(aligned_first - source_coords)
+                + amplitude_energy(aligned_second - source_coords)
+            )
+            endpoint_spread_energy += amplitude_energy(aligned_second - aligned_first)
+            endpoint_delta_energy += amplitude_energy(
+                kabsch_result.aligned_target - source_coords
+            )
             residue_count = mask.sum(dim=1).clamp(min=1.0)
             generated_squared_distance = (
                 (generated - kabsch_result.aligned_target).pow(2).sum(dim=-1) * mask
@@ -702,6 +747,9 @@ def evaluate_detailed(
                 "endpoint_wins": endpoint_wins,
                 "endpoint_sample_count": endpoint_sample_count,
                 "endpoint_component_sums": dict(endpoint_component_sums),
+                "endpoint_moved_energy": endpoint_moved_energy,
+                "endpoint_spread_energy": endpoint_spread_energy,
+                "endpoint_delta_energy": endpoint_delta_energy,
                 "endpoint_batch_count": endpoint_batch_count,
                 "endpoint_temperature_source": dict(endpoint_temperature_source),
                 "endpoint_temperature_generated": dict(endpoint_temperature_generated),
@@ -732,6 +780,9 @@ def evaluate_detailed(
         endpoint_generated_rmsd_sum = merge_scalar("endpoint_generated_rmsd_sum")
         endpoint_wins = merge_scalar("endpoint_wins")
         endpoint_sample_count = merge_scalar("endpoint_sample_count")
+        endpoint_moved_energy = merge_scalar("endpoint_moved_energy")
+        endpoint_spread_energy = merge_scalar("endpoint_spread_energy")
+        endpoint_delta_energy = merge_scalar("endpoint_delta_energy")
         endpoint_batch_count = merge_scalar("endpoint_batch_count")
 
     denominator = max(num_batches * len(tau_values), 1)
@@ -755,6 +806,17 @@ def evaluate_detailed(
         metrics["endpoint_win_rate_pct"] = 100.0 * endpoint_wins / endpoint_sample_count
         for name, value in endpoint_component_sums.items():
             metrics[f"endpoint_{name}"] = value / max(endpoint_batch_count, 1)
+        # Ratios of RMS amplitudes: root the pooled energies, then divide.
+        # Targets are 1.0 for moved and sqrt(2) for spread -- two independent
+        # draws about a common mean differ by sqrt(2) times their own spread.
+        delta_rms = (endpoint_delta_energy / max(endpoint_batch_count, 1)) ** 0.5
+        if delta_rms > 0.0:
+            metrics["endpoint_moved"] = (
+                endpoint_moved_energy / max(endpoint_batch_count, 1)
+            ) ** 0.5 / delta_rms
+            metrics["endpoint_spread"] = (
+                endpoint_spread_energy / max(endpoint_batch_count, 1)
+            ) ** 0.5 / delta_rms
         metrics["endpoint_by_temperature"] = {
             temperature: {
                 "source_rmsd": endpoint_temperature_source[temperature] / endpoint_temperature_counts[temperature],
@@ -950,15 +1012,24 @@ def validate_and_checkpoint(
             optimizer.param_groups[0]["lr"], temperature_str,
         )
         if "endpoint_generated_rmsd" in val_metrics:
+            # moved/spread lead the line: they are what the run is steered on.
+            # The rmsd/win_rate pair that follows is a diagnostic and is
+            # *minimised by not moving* (README section 19), so a run that is
+            # improving on amplitude is expected to look worse on it.
             logger.info(
-                "step %d | endpoint_rmsd: source=%.6f, generated=%.6f, improvement=%.2f%%, "
-                "win_rate=%.2f%% | endpoint_physics: bond=%.6f, angle=%.6f, clash=%.6f",
-                progress.global_step, float(val_metrics["endpoint_source_rmsd"]),
+                "step %d | endpoint_amplitude: moved=%.4f (target 1.0), spread=%.4f "
+                "(target 1.414) | endpoint_physics: bond=%.6f, angle=%.6f, clash=%.6f | "
+                "endpoint_rmsd: source=%.6f, generated=%.6f, improvement=%.2f%%, "
+                "win_rate=%.2f%%",
+                progress.global_step,
+                float(val_metrics.get("endpoint_moved", float("nan"))),
+                float(val_metrics.get("endpoint_spread", float("nan"))),
+                float(val_metrics["endpoint_bond"]), float(val_metrics["endpoint_angle"]),
+                float(val_metrics["endpoint_clash"]),
+                float(val_metrics["endpoint_source_rmsd"]),
                 float(val_metrics["endpoint_generated_rmsd"]),
                 float(val_metrics["endpoint_improvement_pct"]),
                 float(val_metrics["endpoint_win_rate_pct"]),
-                float(val_metrics["endpoint_bond"]), float(val_metrics["endpoint_angle"]),
-                float(val_metrics["endpoint_clash"]),
             )
     endpoint_rmsd = val_metrics.get("endpoint_generated_rmsd")
     endpoint_improved = endpoint_rmsd is not None and float(endpoint_rmsd) < progress.best_endpoint_rmsd

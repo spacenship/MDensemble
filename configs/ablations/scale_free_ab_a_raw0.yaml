@@ -1,0 +1,10 @@
+# Arm A -- control: the current default (raw feature, white noise).
+# Everything the other three arms are measured against.
+base_config: scale_free_ab_base.yaml
+
+flow:
+  scale_free_state_edge: false
+  noise_smoothing_rounds: 0
+
+train:
+  ckpt_dir: checkpoints_ab_scale_free/a_raw0

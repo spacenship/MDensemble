@@ -24,6 +24,7 @@ from pathlib import Path
 
 from protein_flow.config import load_config
 from protein_flow.distributed import get_rank, is_torchrun_launch
+from protein_flow.log_setup import quiet_third_party_logging
 from protein_flow.train import train
 
 
@@ -43,6 +44,10 @@ def main() -> None:
         )
     else:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+    # Has to run before the model is built: it silences transformers through
+    # the environment, and the ESM encoder imports transformers lazily.
+    quiet_third_party_logging()
 
     config = load_config(args.config)
     ckpt_dir = Path(config.train.ckpt_dir)

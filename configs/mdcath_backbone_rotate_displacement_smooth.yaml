@@ -1,0 +1,100 @@
+# Displacement flow + collective base noise, on the norigid base.
+#
+# Inherits the current best setup and changes one modelling field:
+# flow.noise_smoothing_rounds 0 -> 8. Everything else -- data, network,
+# schedule, noise_scale, remove_rigid_motion -- is the run above's.
+#
+# Why, given section 18 already rejected this. That rejection was measured
+# before remove_rigid_motion existed and at 1,500 steps, and the A/B that
+# re-ran it on this base (configs/ablations/scale_free_ab_*.yaml, 6,280 steps,
+# four arms, chunk 0) reverses it. The decisive number is the per-residue
+# flexibility profile correlation:
+#
+#              profile r @1500   @6280    change
+#   raw0            +0.450      +0.554    +0.104
+#   raw8            +0.834      +0.815    -0.019
+#   sf0             +0.473      +0.544    +0.071
+#   sf8             +0.818      +0.818     0.000
+#
+# The smoothing arms are saturated by 1,500 steps and 4.2x the training does
+# not move them; the white-noise arms climb steadily and close a quarter of
+# the gap. That is a difference in the reachable solution, not in convergence
+# rate, and it is the one signal in that A/B mature enough to act on -- bond
+# (0.19-0.72 across the arms, against 0.0083 for the converged norigid run)
+# and the amplitudes are nowhere near their final values at 6,280 steps.
+#
+# Why raw8 and not sf8. Arm B is the only configuration ever measured on this
+# codebase that reaches `spread`, which is the largest remaining deficit
+# (norigid converged at 1.056 against a target of 1.414):
+#
+#                moved   spread   contact J (MD 0.602)   bond
+#   raw8 @6280   1.230    1.557          0.620           0.717
+#   sf8  @6280   0.827    1.031          0.764           0.441
+#   norigid conv 0.832    1.056          0.701           0.0083
+#
+# sf8's amplitude is norigid's, so running it would likely leave the deficit
+# where it is. Overshooting a target that has never been reached is the more
+# informative failure.
+#
+# Why this is not the failure mode section 19 warns about. "Do not chase
+# `moved` with a velocity gain" -- and the gain sweep is exactly what tells
+# the two apart, because it buys amplitude by breaking the fold:
+#
+#                     moved   contact J vs MD
+#   gain 1.2          1.112   0.442 < 0.482   (fold degraded)
+#   raw8 @6280        1.230   0.620 > 0.602   (fold at MD)
+#
+# Same amplitude, opposite contact behaviour. The extra motion here is
+# collective, which is what the base noise was smoothed to supply.
+#
+# What to watch, stated in advance so it can be falsified. raw8's bond term
+# degraded 3.3x over the A/B (0.215 -> 0.717 between 1,500 and 6,280) while
+# sf8's went 2.4x. The converged norigid run sits at 0.0083, so the physics
+# loss has room to pull this back, but if bond does not fall with training
+# while `moved` keeps climbing past ~1.3, this is the gain failure after all
+# and sf8 is the hedge. endpoint_moved / endpoint_spread below are what make
+# that call observable without stopping the run.
+
+base_config: mdcath_backbone_rotate_displacement_norigid.yaml
+
+flow:
+  # 8 rounds is where the base distribution's C(r) fits MD's: RMSE 0.495
+  # (0 rounds) -> 0.146 (4) -> 0.071 (8), negative tail included.
+  noise_smoothing_rounds: 8
+  # Left at the default. The A/B's other axis was whether making the third
+  # flow-state edge scalar scale-free rescues smoothing, and it is a null
+  # result without smoothing (a_raw0 vs c_sf0 agree to within 0.04 on every
+  # ensemble metric) and mixed with it. It is not carried into this run.
+  scale_free_state_edge: false
+
+train:
+  ckpt_dir: checkpoints_mdcath_displacement_smooth
+
+  # The amplitude metrics, and the reason the config guard for this path was
+  # split. velocity_cosine ranks the A/B arms in the *opposite* order to every
+  # distributional metric (raw0 0.812 vs raw8 0.667 at step 6,000, while raw8
+  # wins profile r 0.815 vs 0.554), so a run steered on it would reject the
+  # arm this config exists to test. moved/spread come from model.sample, which
+  # integrates in displacement space correctly; only the differentiable
+  # endpoint *loss* is incompatible with this path and it stays off.
+  val_endpoint_enabled: true
+  # 20, not the default 10: moved and spread are flat from 20 steps to 100
+  # (scripts/diagnostics/ode_step_sweep.py) but 10 has never been checked, and
+  # a monitoring number that is biased by integration error is worse than none.
+  val_endpoint_num_steps: 20
+  # A *global* budget, split across ranks (max_batches // world_size), so on
+  # 4 GPUs this is 4 rollout batches each. Measured on this checkpoint at
+  # batch 32: 17.8 s per batch for the two draws at 20 heun steps, against
+  # ~950 s for the 500 training steps between validations.
+  #
+  #   max_batches   per rank   per validation   overhead
+  #             4          1          17.8 s        1.9%
+  #            16          4          71.2 s        7.5%
+  #            32          8         142.5 s       15.0%
+  #            40         10         178.1 s       18.7%   (whole holdout)
+  #
+  # 16 samples 512 of the holdout's ~1,280 pairs, which is what makes the
+  # overshoot call this run exists to make readable rather than noisy. Drop to
+  # 4 if the schedule tightens; 40 buys the full holdout for another 11%.
+  val_endpoint_max_batches: 16
+  val_endpoint_solver: heun

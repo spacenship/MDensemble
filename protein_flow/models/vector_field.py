@@ -57,6 +57,7 @@ class VectorFieldDecoder(nn.Module):
         rbf_max_dist: float = 20.0,
         remove_com_velocity: bool = True,
         use_flow_state: bool = False,
+        scale_free_state_edge: bool = False,
         remove_rigid_motion: bool = False,
         eps: float = 1e-8,
     ):
@@ -66,6 +67,7 @@ class VectorFieldDecoder(nn.Module):
         self.rbf_max_dist = rbf_max_dist
         self.remove_com_velocity = remove_com_velocity
         self.use_flow_state = use_flow_state
+        self.scale_free_state_edge = scale_free_state_edge
         self.remove_rigid_motion = remove_rigid_motion
         self.eps = eps
 
@@ -137,7 +139,8 @@ class VectorFieldDecoder(nn.Module):
         h_flat = h_fused.reshape(num_nodes, hidden_dim)
         flow_state_flat = flow_state.reshape(num_nodes, 3) if flow_state is not None else None
         edge_scalars = build_edge_scalar_features(
-            graph, self.num_rbf, self.rbf_min_dist, self.rbf_max_dist, flow_state_flat, self.eps
+            graph, self.num_rbf, self.rbf_min_dist, self.rbf_max_dist, flow_state_flat, self.eps,
+            scale_free_state_edge=self.scale_free_state_edge,
         )
         edge_input = torch.cat([h_flat[src], h_flat[dst], edge_scalars], dim=-1)
 

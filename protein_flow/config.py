@@ -271,7 +271,24 @@ class FlowConfig:
     # distributional metric *and* on physics. It conflicts with the
     # ||s_j - s_i|| edge feature, which measures what smoothing removes. See
     # configs/mdcath_backbone_rotate_displacement.yaml for the numbers.
+    #
+    # Retrying it needs scale_free_state_edge below, which is what removes
+    # that conflict.
     noise_smoothing_rounds: int = 0
+    # Normalise the third flow-state edge scalar by the magnitudes it is built
+    # from: ||s_j - s_i|| -> ||s_j - s_i|| / (||s_i|| + ||s_j||).
+    #
+    # The raw form conflates two different things -- how differently the two
+    # ends move, and how much they move at all -- and smoothing collapses it
+    # (mean 6.00 white -> 1.43 at 8 rounds) while the other two scalars hold
+    # at ~2.64, starving a third of the flow-state signal. The ratio is bounded
+    # in [0, 1] and depends only on the *angle* between s_i and s_j, so it
+    # survives smoothing; see scripts/diagnostics/flow_state_features.py.
+    #
+    # Independent of noise_smoothing_rounds on purpose, so the two can be
+    # A/B'd separately -- but the reason to want it is to make smoothing
+    # viable at all. Default off so completed runs stay reproducible.
+    scale_free_state_edge: bool = False
     # Keep the whole flow inside the subspace the target actually lives in:
     # project both the base noise and the predicted velocity onto zero linear
     # *and* angular momentum about the source structure's centroid.
@@ -555,6 +572,14 @@ def validate_config(config: Config) -> None:
     if config.flow.path_type not in valid_paths:
         raise ValueError(f"flow.path_type must be one of {valid_paths}, got {config.flow.path_type!r}")
 
+    if config.flow.scale_free_state_edge and config.flow.path_type != "displacement":
+        # The feature it rescales only exists when a flow state reaches the
+        # network, so setting it elsewhere is a silent no-op.
+        raise ValueError(
+            f"flow.scale_free_state_edge requires flow.path_type='displacement' (the only path "
+            f"that carries a flow state), got {config.flow.path_type!r}"
+        )
+
     if config.flow.path_type == "displacement":
         if config.flow.noise_scale <= 0.0:
             raise ValueError(
@@ -566,15 +591,24 @@ def validate_config(config: Config) -> None:
                 f"flow.noise_smoothing_rounds must be >= 0, got "
                 f"{config.flow.noise_smoothing_rounds}"
             )
-        if config.loss.endpoint_enabled or config.train.val_endpoint_enabled:
-            # _differentiable_rollout and the validation rollout both integrate
-            # in coordinate space from x0 and never build a flow state, so they
-            # would call the model with the argument it was sized for missing.
+        if config.loss.endpoint_enabled:
+            # _differentiable_rollout calls the model as model(x, tau, ...) and
+            # steps x in coordinate space from x0, never building a flow state,
+            # so it would call the model with the argument it was sized for
+            # missing. The validation rollout is *not* in this position -- it
+            # goes through model.sample, which dispatches to
+            # integrate_displacement_ode and draws its own eps -- so
+            # train.val_endpoint_enabled is allowed here and is what supplies
+            # the endpoint_moved / endpoint_spread amplitude metrics. Those are
+            # the only in-training signal that ranks arms the same way the
+            # distributional metrics do; velocity_cosine ranks them backwards
+            # (README section 19).
             raise ValueError(
-                "flow.path_type='displacement' is incompatible with the endpoint rollout "
-                "(loss.endpoint_enabled / train.val_endpoint_enabled): that rollout integrates "
-                "in coordinate space. Set both to false; use scripts/evaluate_ensemble.py for "
-                "sampled-structure metrics instead."
+                "flow.path_type='displacement' is incompatible with the differentiable "
+                "endpoint loss (loss.endpoint_enabled): that rollout integrates in coordinate "
+                "space. Set it to false. train.val_endpoint_enabled is supported and is how "
+                "moved/spread reach the validation log; scripts/evaluate_ensemble.py remains "
+                "the end-to-end measurement."
             )
 
     if config.data.rotation.enabled:

@@ -1364,7 +1364,15 @@ training shortfall.
 does reach past its k-NN radius given enough training. Section 19 has the
 comparison; the residual gap is real but roughly half what this table shows.
 
-### The correlated-noise experiment (tried, measured, rejected)
+### The correlated-noise experiment (rejected here, then reversed -- see section 20)
+
+> **This subsection records the first attempt and its reasoning. Its
+> conclusion no longer holds.** Re-run on the `remove_rigid_motion` base and
+> given 4.2x the training, correlated noise wins decisively on the
+> distributional metrics. Section 20 has the measurement. What survives from
+> here is the diagnosis of *why* the first attempt failed and the
+> `scale_free_state_edge` feature it motivated -- which turned out not to be
+> the thing that mattered.
 
 Flow matching does not require an isotropic base -- only one that can be
 sampled and is not a point mass. So the base can be *made* collective:
@@ -1665,19 +1673,163 @@ is still measurably *less* collective than MD at every scale beyond one hop.
 
 1. **Done: `flow.remove_rigid_motion`.** Addresses deficit 2, a measured 17.0%
    of the output energy, and is a strict reduction of the flow-matching error
-   rather than a trade. Run
-   `configs/mdcath_backbone_rotate_displacement_norigid.yaml` to collect it.
-2. **Make `||s_j - s_i||` scale-free** (e.g. `/ (||s_i|| + ||s_j||)`) and retry
-   `noise_smoothing_rounds`. Correlated noise was rejected for starving that
-   feature, and the residual under-collectivity is exactly what it was meant
-   to fix. This is the cheapest attack on deficit 1.
+   rather than a trade. Collected by
+   `configs/mdcath_backbone_rotate_displacement_norigid.yaml`: `moved` 0.738 ->
+   0.832, `spread` 0.951 -> 1.056, `profile r` +0.838 -> +0.881, and bond,
+   angle and clash all fell. Section 20 has the table.
+2. **Done, and it reversed the section 18 result.** Making `||s_j - s_i||`
+   scale-free was the hypothesis; the measurement says the scale-free feature
+   is a null and `noise_smoothing_rounds` is the whole effect. Section 20.
 3. Widen the decoder's reach -- larger `knn_k`, more geometric layers, or a
    genuine collective-mode term. The step sweep says the field is the limit
    and the gain sweep says the field's *direction* is the limit, so this is
    where the remaining 0.840 lives. It costs a retrain and a memory decision,
-   which is why it is last rather than first.
+   which is why it is last rather than first. **Hold until the smoothing run
+   in section 20 lands** -- it attacks the same deficit for the price of a
+   config field.
 
 A note on what not to do: **do not chase `moved` with a velocity gain.** It
 works on the metric and breaks the protein, and the run that most needs
 watching for this is the one that follows a genuine fix, because the fix will
 move `moved` in the same direction that the mistake does.
+
+## 20. Rigid projection, and the correlated-noise result reversing
+
+Two of section 19's three follow-ups are now measured. The first landed as
+predicted; the second reversed a conclusion this README had recorded as
+settled, which is why the reasoning is kept rather than edited away.
+
+### `remove_rigid_motion`, collected
+
+`configs/mdcath_backbone_rotate_displacement_norigid.yaml`, 41,850 steps,
+exit 0. Best checkpoint step 36,500 (`val_loss` 6.0262). Evaluated with
+`evaluate_ensemble.py` on the same 5 domains x 5 temperatures:
+
+| | previous run | **norigid** | target |
+|---|---|---|---|
+| moved | 0.738 | **0.832** | 1.0 |
+| spread | 0.951 | **1.056** | 1.41 |
+| profile r | +0.838 | **+0.881** | > 0.5 |
+| JS | 0.044 | **0.033** | 0 |
+| contact J | 0.732 | 0.701 | 0.602 |
+| bond | 0.0088 | **0.0083** | 0 |
+| angle | 0.0167 | **0.0143** | 0 |
+| clash | 0.0051 | **0.0045** | 0 |
+
+`moved` rose *and* all three physics terms fell, which is what distinguishes
+this from the velocity-gain failure mode: the projection removes amplitude the
+target cannot contain, so what is left is better spent.
+
+Two things not to read past. At 450 K `contact J` is 0.360 against MD's
+0.363 -- the previous run sat above the baseline at 0.373, so the headroom on
+the "moves less than MD" side is now gone at the hardest condition. And the
+drop in the pooled `contact J` (0.732 -> 0.701) is one unit, not a trend:
+`1sxjE02` at 450 K scores 0.036 against MD's 0.271 while the other 24 sit at
+or above their baselines. That outlier is unexplained.
+
+### Correlated noise wins, and `scale_free_state_edge` is not why
+
+Section 18 rejected `noise_smoothing_rounds` and named the cause: smoothing
+collapses `||s_j - s_i||`, the one flow-state edge scalar that measures
+exactly what smoothing removes. `flow.scale_free_state_edge` makes that
+scalar a ratio, which should rescue it. The 2x2 is in
+`configs/ablations/scale_free_ab_*.yaml` -- 6,280 steps on chunk 0, one arm
+per GPU, all four on the norigid base:
+
+| | scale-free | smoothing |
+|---|---|---|
+| A `a_raw0` | off | 0 |
+| B `b_raw8` | off | 8 |
+| C `c_sf0` | on | 0 |
+| D `d_sf8` | on | 8 |
+
+`evaluate_ensemble.py` at 6,280 steps, 5 domains x 5 temperatures:
+
+| | target | A | B | C | D |
+|---|---|---|---|---|---|
+| moved | 1.0 | 0.760 | 1.230 | 0.742 | **0.827** |
+| spread | 1.41 | 1.048 | **1.557** | 1.022 | 1.031 |
+| profile r | > 0.5 | +0.554 | +0.815 | +0.544 | **+0.818** |
+| JS | 0 | 0.091 | **0.030** | 0.090 | 0.061 |
+| contact J | 0.602 | 0.641 | **0.620** | 0.656 | 0.764 |
+| bond | 0 | 0.349 | 0.717 | **0.346** | 0.441 |
+
+**Smoothing is the whole effect and the scale-free feature is a null.** A and
+C -- the two unsmoothed arms -- agree to within 0.04 on every metric, the
+largest difference being `angle` at 0.036. The hypothesis that motivated the
+feature (that rescuing `||s_j - s_i||` is what makes correlated noise viable)
+is not what the data says; smoothing works with the raw feature.
+
+The signal to act on is `profile r`, because it is the only one mature at
+this length:
+
+| profile r | @1500 | @6280 | change |
+|---|---|---|---|
+| A raw0 | +0.450 | +0.554 | +0.104 |
+| B raw8 | +0.834 | +0.815 | -0.019 |
+| C sf0 | +0.473 | +0.544 | +0.071 |
+| D sf8 | +0.818 | +0.818 | 0.000 |
+
+The smoothing arms are saturated by 1,500 steps and 4.2x the training does not
+move them, while the white-noise arms climb steadily and close a quarter of
+the gap. That is a difference in the reachable solution rather than in
+convergence rate. Everything else in the table is immature -- `bond` runs
+0.35-0.72 across the arms against 0.0083 for the converged norigid run.
+
+### `velocity_cosine` ranks the arms backwards
+
+This is the methodological result, and it is worth more than the arm choice.
+Throughout the A/B, `velocity_cosine` said arm A was winning by a wide margin:
+
+| | v_cos @6000 | profile r @6280 | JS @6280 |
+|---|---|---|---|
+| A raw0 | **0.812** | +0.554 | 0.091 |
+| B raw8 | 0.667 | **+0.815** | **0.030** |
+
+`velocity_cosine` measures direction agreement and does not penalise
+amplitude, so a field that shrinks toward the conditional mean scores well on
+it. The cleanest demonstration is at 450 K, where A moves *less* than MD
+(`|d|` 7.56 against 9.66) while breaking *more* contacts (`cj` 0.167 against
+MD's 0.363): less motion, worse organised. Section 18's collapse detectors
+are still the right tool for detecting collapse; they are not a ranking.
+
+A rollout-free replacement was tried and does not work. The single-step
+displacement estimate `RMS|x_tau + (1-tau) v| / RMS|delta|` -- free, since the
+physics terms already compute it -- separates the arms by 0.006 (0.828, 0.830,
+0.833, 0.828 for A/B/C/D). The difference between these models is what
+integration compounds, so measuring it needs an actual rollout.
+
+`train.val_endpoint_enabled` is that rollout, and it now reports
+`endpoint_moved` and `endpoint_spread` on two draws per batch. It had been
+rejected outright for the displacement path along with the differentiable
+endpoint *loss*; only the loss is genuinely incompatible
+(`_differentiable_rollout` steps in coordinate space and never builds a flow
+state), while the validation rollout goes through `model.sample`, which
+dispatches to `integrate_displacement_ode`. The guard is now split.
+
+### What to try next, in order
+
+1. **Run smoothing at full scale.**
+   `configs/mdcath_backbone_rotate_displacement_smooth.yaml`, arm B's setting
+   on the norigid base. B is the only configuration measured on this codebase
+   that reaches `spread` -- 1.557 against a target of 1.414, where no
+   converged run has passed 1.056 -- and it does so while holding `contact J`
+   at MD's own value, which is what separates it from the gain failure
+   (gain 1.2: `moved` 1.112 with `contact J` 0.442 against MD's 0.482).
+   Watch `endpoint_moved` and the bond term together: B's bond degraded 3.3x
+   over the A/B while D's went 2.4x, and if bond does not fall with training
+   while `moved` climbs past ~1.3 then this is the gain failure after all and
+   arm D is the hedge.
+2. **Explain `1sxjE02` at 450 K.** One holdout unit at 0.036 against MD's
+   0.271. Score all 25 holdout domains rather than the 5 the A/B used, and see
+   whether it is a domain property or the leading edge of a systematic failure
+   at the top temperature -- where, per above, the headroom is already gone.
+3. Widen the decoder's reach (`knn_k`, geometric layers, a collective-mode
+   term). Unchanged from section 19, and still last: item 1 attacks the same
+   deficit for the price of a config field.
+
+A caveat that applies to all of the above: the A/B arms trained on chunk 0
+only, 40 passes over fixed data, single seed. `profile r`'s 0.27 gap is far
+outside anything a seed could produce, but B-versus-D's amplitude difference
+is not, and the overshoot could yet be an artifact of repeated exposure to one
+chunk rather than of the noise model.

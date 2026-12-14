@@ -1,0 +1,10 @@
+# Local-data variant of the canonical full mdCATH training configuration.
+# The canonical config points to the original workstation path; this host's
+# validated mdCATH shards are staged under MDsurrogate/data.
+base_config: mdcath_full.yaml
+
+data:
+  mdcath_dir: /data1/miplab/wjyang/MDsurrogate/data
+
+train:
+  ckpt_dir: checkpoints_mdcath_full_g4-7

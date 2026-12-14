@@ -1,0 +1,12 @@
+# Arm B -- the combination already rejected once, re-measured on the norigid
+# base so the attribution in this A/B is internally consistent. Its previous
+# numbers were collected before remove_rigid_motion existed and are not
+# directly comparable to anything here.
+base_config: scale_free_ab_base.yaml
+
+flow:
+  scale_free_state_edge: false
+  noise_smoothing_rounds: 8
+
+train:
+  ckpt_dir: checkpoints_ab_scale_free/b_raw8

@@ -9,8 +9,8 @@ it -- and with rank 0 blocked the other ranks sit spinning in their NCCL
 wait. Observed as ~16 minutes of no step logs at 100% GPU on rank 1.
 
 ``load_cached`` asks for the cached copy first and only touches the network
-when the asset is genuinely absent, so a fresh machine still works and pays
-the download exactly once.
+when the asset is genuinely absent or incomplete, so a fresh machine still
+works and pays the download exactly once.
 
 This deliberately does not use ``HF_HUB_OFFLINE``: the mdCATH shard rotation
 (:mod:`protein_flow.data.shard_rotation`) has to stay online, so offline mode
@@ -34,10 +34,19 @@ def load_cached(loader: Callable[..., Any], model_name: str, **kwargs: Any) -> A
     """
     try:
         return loader.from_pretrained(model_name, local_files_only=True, **kwargs)
-    except OSError:
+    except (OSError, TypeError) as error:
         # Missing from the cache, or only partially there. Fall back to the
         # network so a first run still works; later runs hit the cache.
+        #
+        # TypeError belongs here because tokenizers do not report a partial
+        # cache as an OSError. ``from_pretrained`` resolves every vocab file
+        # with ``_raise_exceptions_for_missing_entries=False``, so an absent
+        # vocab.txt becomes ``vocab_file=None`` and only blows up further down
+        # in the tokenizer's own ``open(vocab_file)`` -- as it did on a machine
+        # whose cache held ESM2's config.json and weights but none of its
+        # tokenizer files.
         logger.info(
-            "%s is not in the local HuggingFace cache; downloading it once.", model_name
+            "%s is not fully in the local HuggingFace cache (%s); downloading it once.",
+            model_name, error,
         )
         return loader.from_pretrained(model_name, **kwargs)

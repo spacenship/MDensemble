@@ -1,0 +1,10 @@
+# Arm D -- the actual hypothesis: correlated base noise, with the feature that
+# smoothing used to collapse now made scale-free.
+base_config: scale_free_ab_base.yaml
+
+flow:
+  scale_free_state_edge: true
+  noise_smoothing_rounds: 8
+
+train:
+  ckpt_dir: checkpoints_ab_scale_free/d_sf8
